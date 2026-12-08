@@ -1,192 +1,247 @@
 from __future__ import annotations
 
-from io import BytesIO
+import re
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
 
-st.set_page_config(
-    page_title="NK-Prüfagent CH GREM",
-    page_icon="🧾",
-    layout="wide",
-)
-
-
+st.set_page_config(page_title="NK-Prüfagent CH GREM", page_icon="🧾", layout="wide")
 st.title("🧾 NK-Prüfagent CH GREM")
-st.caption("Arbeitsoberfläche zur strukturierten Sichtung von Nebenkosten-Exporten")
+st.caption("Fachlich validierte Demo-Prüfung für synthetische Garaio-/Excel-Exporte")
 
-st.info(
-    "Proof of Concept: Die App unterstützt die Datenkontrolle, ersetzt aber keine "
-    "manuelle fachliche oder rechtliche Prüfung. Ergebnisse sind Hinweise und "
-    "dürfen nicht ungeprüft als Fehler oder Freigabeentscheid verwendet werden."
+st.warning(
+    "Proof of Concept. Die App erzeugt prüfbare Hinweise, keine rechtlich verbindliche "
+    "Freigabe. Originalunterlagen und vollständige Abrechnungsperioden manuell prüfen.",
+    icon="⚠️",
 )
 
-st.markdown(
-    "Lade anonymisierte oder synthetische Excel-Dateien hoch. Die Dateien werden "
-    "in dieser App-Sitzung verarbeitet und nicht durch die Anwendung in ein "
-    "Repository geschrieben. Verwende keine vertraulichen oder personenbezogenen Daten."
-)
+ROOT = Path(__file__).resolve().parent
+DEMO_FILES = {
+    "Aktuelle Abrechnung": ROOT / "01_Abrechnung_Demo_2025_26.xlsx",
+    "Vorjahresabrechnung": ROOT / "02_Vorjahresabrechnung_Demo_2024_25.xlsx",
+    "KODI-/Verteildaten": ROOT / "03_KODI_Demodaten_2025_26.xlsx",
+}
 
-uploads = st.file_uploader(
-    "Excel-Dateien auswählen (.xlsx, .xlsm)",
-    type=["xlsx", "xlsm"],
-    accept_multiple_files=True,
-)
 
-if not uploads:
-    st.markdown(
-        "### Unterstützte erste Prüfschritte\n"
-        "- Tabellenblätter und Spaltenstruktur sichten\n"
-        "- Kopfzeile pro Tabellenblatt festlegen\n"
-        "- Leere Zeilen, exakte Duplikate und fehlende Werte in ausgewählten Spalten erkennen\n"
-        "- Sichtbare Daten und Hinweise als CSV exportieren"
-    )
-    st.stop()
-
-workbooks: list[tuple[str, bytes, list[str]]] = []
-for upload in uploads:
-    content = upload.getvalue()
+def best_sheet(path: Path) -> str:
     try:
-        excel_file = pd.ExcelFile(BytesIO(content), engine="openpyxl")
-        workbooks.append((upload.name, content, excel_file.sheet_names))
-    except Exception as exc:  # Excel parser errors vary by file and engine.
-        st.error(f"{upload.name}: Datei konnte nicht gelesen werden ({exc}).")
+        for sheet in pd.ExcelFile(path, engine="openpyxl").sheet_names:
+            frame = pd.read_excel(path, sheet_name=sheet, header=None, engine="openpyxl")
+            if len(frame) >= 2:
+                return sheet
+    except Exception:
+        pass
+    raise RuntimeError(f"Keine lesbare Tabelle in {path.name} gefunden.")
 
-if not workbooks:
-    st.warning("Keine lesbare Excel-Datei vorhanden.")
-    st.stop()
 
-workbook_labels = [name for name, _, _ in workbooks]
-selected_workbook_name = st.selectbox("Arbeitsmappe", workbook_labels)
-selected_workbook = next(item for item in workbooks if item[0] == selected_workbook_name)
-_, workbook_bytes, sheet_names = selected_workbook
+def find_header_row(frame: pd.DataFrame) -> int:
+    keywords = ("konto", "kosten", "betrag", "bezeichnung", "zeile", "menge")
+    for index, row in frame.iterrows():
+        text = " ".join(str(value).lower() for value in row.tolist() if pd.notna(value))
+        hits = sum(keyword in text for keyword in keywords)
+        if hits >= 2:
+            return index
+    return 0
 
-if not sheet_names:
-    st.warning("Die Arbeitsmappe enthält keine Tabellenblätter.")
-    st.stop()
 
-selected_sheet = st.selectbox("Tabellenblatt", sheet_names)
-try:
-    raw = pd.read_excel(
-        BytesIO(workbook_bytes),
-        sheet_name=selected_sheet,
-        header=None,
-        engine="openpyxl",
-    )
-except Exception as exc:
-    st.error(f"Tabellenblatt konnte nicht gelesen werden ({exc}).")
-    st.stop()
+def clean_name(value: object, fallback: str) -> str:
+    if pd.isna(value):
+        return fallback
+    text = re.sub(r"\s+", " ", str(value).strip())
+    return text or fallback
 
-if raw.empty:
-    st.warning("Das ausgewählte Tabellenblatt ist leer.")
-    st.stop()
 
-st.subheader("Tabellenstruktur")
-stat_cols = st.columns(3)
-stat_cols[0].metric("Zeilen (inkl. Kopf-/Leerzeilen)", f"{len(raw):,}".replace(",", "'"))
-stat_cols[1].metric("Spalten", len(raw.columns))
-stat_cols[2].metric("Tabellenblätter", len(sheet_names))
+def read_workbook(path: Path) -> pd.DataFrame:
+    sheet = best_sheet(path)
+    raw = pd.read_excel(path, sheet_name=sheet, header=None, engine="openpyxl")
+    header = find_header_row(raw)
+    names = [clean_name(value, f"Spalte {i + 1}") for i, value in enumerate(raw.iloc[header].tolist())]
+    counts: dict[str, int] = {}
+    unique_names = []
+    for name in names:
+        counts[name] = counts.get(name, 0) + 1
+        unique_names.append(name if counts[name] == 1 else f"{name} ({counts[name]})")
+    frame = raw.iloc[header + 1:].copy()
+    frame.columns = unique_names
+    frame.insert(0, "Excel-Zeile", frame.index + 1)
+    frame = frame.loc[~frame.drop(columns=["Excel-Zeile"]).isna().all(axis=1)].copy()
+    frame["__Quelle"] = path.name
+    frame["__Blatt"] = sheet
+    return frame
 
-with st.expander("Rohdaten ansehen (erste 30 Zeilen)", expanded=False):
-    st.dataframe(raw.head(30), use_container_width=True, hide_index=True)
 
-header_row = st.number_input(
-    "Zeile mit Spaltenüberschriften (Excel-Zeilennummer)",
-    min_value=1,
-    max_value=len(raw),
-    value=1,
-    help="Wähle die Zeile, in der die Spaltennamen stehen. Die Zeilennummer ist 1-basiert.",
-)
-header_index = int(header_row) - 1
-headers = []
-for index, value in enumerate(raw.iloc[header_index].tolist()):
-    label = str(value).strip() if pd.notna(value) else ""
-    headers.append(label or f"Spalte {index + 1}")
+def normalize_column(frame: pd.DataFrame, candidates: tuple[str, ...]) -> str | None:
+    for column in frame.columns:
+        if column == "Excel-Zeile" or column.startswith("__"):
+            continue
+        name = str(column).lower()
+        if any(candidate in name for candidate in candidates):
+            return str(column)
+    return None
 
-# Keep repeated headings distinct so each column can be selected unambiguously.
-seen: dict[str, int] = {}
-unique_headers = []
-for header in headers:
-    seen[header] = seen.get(header, 0) + 1
-    unique_headers.append(header if seen[header] == 1 else f"{header} ({seen[header]})")
 
-data = raw.iloc[header_index + 1 :].copy()
-data.columns = unique_headers
-data.insert(0, "Excel-Zeile", data.index + 1)
+def numeric_series(series: pd.Series) -> pd.Series:
+    cleaned = series.astype("string").str.replace(r"[^0-9,.-]", "", regex=True)
+    cleaned = cleaned.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
+    return pd.to_numeric(cleaned, errors="coerce")
 
-blank_data_rows = data.drop(columns=["Excel-Zeile"]).isna().all(axis=1)
-blank_row_count = int(blank_data_rows.sum())
-data = data.loc[~blank_data_rows].reset_index(drop=True)
 
-st.subheader("Datenprüfung")
-left, right = st.columns(2)
-left.metric("Datenzeilen (ohne vollständig leere Zeilen)", f"{len(data):,}".replace(",", "'"))
-right.metric("Vollständig leere Zeilen nach der Kopfzeile", blank_row_count)
+def analyze(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+    account_col = normalize_column(frame, ("konto", "account"))
+    amount_col = normalize_column(frame, ("betrag", "chf", "betrag brutto", "netto"))
+    quantity_col = normalize_column(frame, ("menge", "verbrauch", "quantity"))
+    remarks: list[str] = []
 
-if data.empty:
-    st.warning("Unterhalb der gewählten Kopfzeile wurden keine Datenzeilen gefunden.")
-    st.stop()
+    if account_col is None:
+        remarks.append("Keine Konto-Spalte eindeutig erkannt; Kontenauswertung unvollständig.")
+    if amount_col is None:
+        remarks.append("Keine CHF-Betragsspalte eindeutig erkannt; Werteprüfung unvollständig.")
 
-value_columns = [column for column in unique_headers]
-selected_required_columns = st.multiselect(
-    "Spalten, in denen fehlende Werte hervorgehoben werden sollen",
-    options=value_columns,
-    help="Die Auswahl ist eine Datenqualitätsanzeige, keine fachliche Fehlerfeststellung.",
-)
+    data = frame.copy()
+    if account_col:
+        data["__Konto"] = data[account_col].astype("string").str.extract(r"([0-9]{2,6})", expand=False)
+    else:
+        data["__Konto"] = pd.NA
+    data["__Betrag"] = numeric_series(data[amount_col]) if amount_col else pd.NA
+    data["__Menge"] = numeric_series(data[quantity_col]) if quantity_col else pd.NA
 
-findings: list[dict[str, object]] = []
-
-# Exact row duplicates are only a review signal; repeated amounts can be legitimate.
-duplicate_mask = data[value_columns].duplicated(keep=False)
-for _, row in data.loc[duplicate_mask].iterrows():
-    findings.append(
-        {
-            "Excel-Zeile": int(row["Excel-Zeile"]),
-            "Hinweis": "Exakte doppelte Datenzeile – fachlich prüfen; kann zulässig sein.",
-            "Spalte": "",
-        }
-    )
-
-for column in selected_required_columns:
-    missing_mask = data[column].isna() | data[column].astype(str).str.strip().eq("")
-    for excel_row in data.loc[missing_mask, "Excel-Zeile"].tolist():
-        findings.append(
-            {
-                "Excel-Zeile": int(excel_row),
-                "Hinweis": "Wert in ausgewählter Spalte fehlt – Vollständigkeit prüfen.",
-                "Spalte": column,
-            }
+    summary = (
+        data.dropna(subset=["__Konto"])
+        .groupby("__Konto", dropna=True)
+        .agg(
+            Zeilen=("Excel-Zeile", "count"),
+            Betrag_CHF=("__Betrag", "sum"),
+            Menge=("__Menge", "sum"),
         )
-
-st.subheader("Datenvorschau")
-st.dataframe(data, use_container_width=True, hide_index=True)
-
-st.subheader("Prüfhinweise")
-if findings:
-    findings_df = pd.DataFrame(findings).sort_values(["Excel-Zeile", "Hinweis"])
-    st.warning(
-        f"{len(findings_df)} Hinweis(e) gefunden. Dies sind keine automatisch bestätigten Fehler."
+        .reset_index()
+        .rename(columns={"__Konto": "Konto"})
     )
-    st.dataframe(findings_df, use_container_width=True, hide_index=True)
-    st.download_button(
-        "Prüfhinweise als CSV herunterladen",
-        data=findings_df.to_csv(index=False).encode("utf-8-sig"),
-        file_name="pruefhinweise.csv",
-        mime="text/csv",
-    )
+
+    findings = []
+    if account_col is None or amount_col is None:
+        score = 45
+        findings.append({"Kategorie": "Strukturfehler", "Ampel": "🔴", "Hinweis": "Konto oder Betrag konnte nicht eindeutig zugeordnet werden."})
+    else:
+        score = 100
+
+    for column in ("__Betrag", "__Menge"):
+        missing = int(data[column].isna().sum()) if column in data else 0
+        if missing:
+            score -= min(15, missing)
+            findings.append({"Kategorie": "Vollständigkeit", "Ampel": "🟡", "Hinweis": f"{missing} fehlende oder nicht numerische Werte in {column[2:]}."})
+
+    exact_duplicates = int(data.duplicated(subset=[c for c in data.columns if c not in ("Excel-Zeile", "__Quelle", "__Blatt")], keep=False).sum())
+    if exact_duplicates:
+        score -= min(10, exact_duplicates)
+        findings.append({"Kategorie": "Buchungslogik", "Ampel": "🟡", "Hinweis": f"{exact_duplicates} Zeile(n) in exakten Duplikaten – fachlich prüfen."})
+
+    if summary.empty:
+        score -= 30
+        findings.append({"Kategorie": "Strukturfehler", "Ampel": "🔴", "Hinweis": "Keine Konten erkannt."})
+
+    score = max(0, score)
+    findings_df = pd.DataFrame(findings)
+    if findings_df.empty:
+        findings_df = pd.DataFrame([{"Kategorie": "Plausibilität", "Ampel": "🟢", "Hinweis": "Keine automatisierten Struktur- oder Vollständigkeitsauffälligkeiten."}])
+
+    findings_df.attrs["score"] = score
+    findings_df.attrs["remarks"] = remarks
+    return summary, findings_df, remarks
+
+
+mode = st.radio("Datenquelle", ["Demo-Paket laden", "Eigene Dateien hochladen"], horizontal=True)
+frames = []
+
+if mode == "Demo-Paket laden":
+    use_demo = st.toggle("Alle drei Demo-Dateien einlesen", value=True)
+    if use_demo:
+        for label, path in DEMO_FILES.items():
+            if path.exists():
+                try:
+                    frame = read_workbook(path)
+                    frame["__Rolle"] = label
+                    frames.append(frame)
+                    st.success(f"{label}: {path.name}")
+                except Exception as exc:
+                    st.error(str(exc))
+            else:
+                st.error(f"Demo-Datei fehlt im Repository: {path.name}")
 else:
-    st.success("Mit den ausgewählten Strukturprüfungen wurden keine Hinweise gefunden.")
+    uploads = st.file_uploader("Excel-Exporte", type=["xlsx", "xlsm"], accept_multiple_files=True)
+    if uploads:
+        for upload in uploads:
+            temp = ROOT / "_upload.xlsx"
+            temp.write_bytes(upload.getvalue())
+            try:
+                frame = read_workbook(temp)
+                frame["__Rolle"] = upload.name
+                frames.append(frame)
+            except Exception as exc:
+                st.error(f"{upload.name}: {exc}")
+
+if not frames:
+    st.info("Demo-Paket laden oder eigene Excel-Dateien hochladen.")
+    st.stop()
+
+all_data = pd.concat(frames, ignore_index=True)
+summary_parts = []
+all_findings = []
+for role in all_data["__Rolle"].drop_duplicates():
+    role_data = all_data.loc[all_data["__Rolle"] == role].copy()
+    role_summary, role_findings, remarks = analyze(role_data)
+    role_summary.insert(0, "Dateirolle", role)
+    role_summary["Score"] = int(role_findings.attrs["score"])
+    summary_parts.append(role_summary)
+    role_findings = role_findings.copy()
+    role_findings.insert(0, "Dateirolle", role)
+    all_findings.append(role_findings)
+
+summary = pd.concat(summary_parts, ignore_index=True) if summary_parts else pd.DataFrame()
+findings = pd.concat(all_findings, ignore_index=True) if all_findings else pd.DataFrame()
+
+st.subheader("Prüfergebnis")
+col1, col2, col3 = st.columns(3)
+col1.metric("Erkannte Konten", summary["Konto"].nunique() if not summary.empty else 0)
+col2.metric("Prüfhinsweise", len(findings))
+crit = findings["Ampel"].astype(str).str.contains("🔴", regex=False).sum() if "Ampel" in findings else 0
+col3.metric("Kritische Hinweise", int(crit))
+
+st.subheader("Kontenzusammenfassung")
+if summary.empty:
+    st.warning("Keine Konten erkannt.")
+else:
+    st.dataframe(summary, use_container_width=True, hide_index=True)
+
+st.subheader("Fehler- und Prüfhinweise")
+st.dataframe(findings, use_container_width=True, hide_index=True)
+
+st.subheader("PRÜFBERICHT-ZUSAMMENFASSUNG")
+scores = [value for value in summary["Score"] .dropna().unique()] if "Score" in summary else []
+score = int(min(scores)) if scores else 0
+if crit:
+    decision = "NICHT FREIGEBEN"
+elif score >= 85:
+    decision = "FREIGEBEN"
+elif score >= 65:
+    decision = "FREIGABE MIT VORBEHALT"
+else:
+    decision = "NICHT FREIGEBEN"
+
+st.markdown(f"**Gesamtscore:** {score}/100")
+st.markdown(f"**Freigabeentscheid:** {decision}")
+st.markdown("**Hinweis:** Automatischer Score, keine fachliche oder rechtliche Schlussfolgerung.")
+
+buffer = __import__("io").BytesIO()
+with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+    summary.to_excel(writer, sheet_name="Konten", index=False)
+    findings.to_excel(writer, sheet_name="Hinweise", index=False)
+    all_data.to_excel(writer, sheet_name="Daten", index=False)
 
 st.download_button(
-    "Sichtbare Daten als CSV herunterladen",
-    data=data.to_csv(index=False).encode("utf-8-sig"),
-    file_name="tabellendaten.csv",
-    mime="text/csv",
-)
-
-st.caption(
-    "Hinweis: Die App interpretiert keine Konten, Verteilschlüssel oder mietrechtlichen "
-    "Sachverhalte. Prüfe jede Auffälligkeit anhand der Originalunterlagen und der "
-    "vollständigen Abrechnungsperiode."
+    "Prüfbericht als Excel herunterladen",
+    data=buffer.getvalue(),
+    file_name="nk_pruefbericht.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 )

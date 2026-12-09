@@ -27,12 +27,24 @@ DEMO_FILES = {
 
 def best_sheet(path: Path) -> str:
     try:
-        for sheet in pd.ExcelFile(path, engine="openpyxl").sheet_names:
-            frame = pd.read_excel(path, sheet_name=sheet, header=None, engine="openpyxl")
-            if len(frame) >= 2:
-                return sheet
+        fallback = None
+        with pd.ExcelFile(path, engine="openpyxl") as workbook:
+            for sheet in workbook.sheet_names:
+                frame = pd.read_excel(workbook, sheet_name=sheet, header=None)
+                if len(frame) < 2:
+                    continue
+                if fallback is None:
+                    fallback = sheet
+                header = find_header_row(frame)
+                names = [str(value).lower() for value in frame.iloc[header].tolist() if pd.notna(value)]
+                has_account = any("konto" in name or "account" in name for name in names)
+                has_amount = any(any(term in name for term in ("betrag", "chf", "netto")) for name in names)
+                if has_account and has_amount:
+                    return sheet
     except Exception:
         pass
+    if fallback is not None:
+        return fallback
     raise RuntimeError(f"Keine lesbare Tabelle in {path.name} gefunden.")
 
 
@@ -75,6 +87,8 @@ def read_workbook(path: Path) -> pd.DataFrame:
 def normalize_column(frame: pd.DataFrame, candidates: tuple[str, ...]) -> str | None:
     for column in frame.columns:
         if column == "Excel-Zeile" or column.startswith("__"):
+            continue
+        if frame[column].isna().all():
             continue
         name = str(column).lower()
         if any(candidate in name for candidate in candidates):
@@ -120,24 +134,32 @@ def analyze(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]
     )
 
     findings = []
-    if account_col is None or amount_col is None:
+    if account_col is None and amount_col is None:
+        score = 100
+        findings.append({
+            "Kategorie": "Nicht anwendbar",
+            "Ampel": "⚪",
+            "Hinweis": "Keine Konto- und CHF-Betragsspalte erkannt; Kontenprüfung für diese Datei übersprungen.",
+        })
+    elif account_col is None or amount_col is None:
         score = 45
         findings.append({"Kategorie": "Strukturfehler", "Ampel": "🔴", "Hinweis": "Konto oder Betrag konnte nicht eindeutig zugeordnet werden."})
     else:
         score = 100
 
-    for column in ("__Betrag", "__Menge"):
-        missing = int(data[column].isna().sum()) if column in data else 0
-        if missing:
-            score -= min(15, missing)
-            findings.append({"Kategorie": "Vollständigkeit", "Ampel": "🟡", "Hinweis": f"{missing} fehlende oder nicht numerische Werte in {column[2:]}."})
+    if account_col is not None or amount_col is not None:
+        for column in ("__Betrag", "__Menge"):
+            missing = int(data[column].isna().sum()) if column in data else 0
+            if missing:
+                score -= min(15, missing)
+                findings.append({"Kategorie": "Vollständigkeit", "Ampel": "🟡", "Hinweis": f"{missing} fehlende oder nicht numerische Werte in {column[2:]}."})
 
-    exact_duplicates = int(data.duplicated(subset=[c for c in data.columns if c not in ("Excel-Zeile", "__Quelle", "__Blatt")], keep=False).sum())
-    if exact_duplicates:
-        score -= min(10, exact_duplicates)
-        findings.append({"Kategorie": "Buchungslogik", "Ampel": "🟡", "Hinweis": f"{exact_duplicates} Zeile(n) in exakten Duplikaten – fachlich prüfen."})
+        exact_duplicates = int(data.duplicated(subset=[c for c in data.columns if c not in ("Excel-Zeile", "__Quelle", "__Blatt")], keep=False).sum())
+        if exact_duplicates:
+            score -= min(10, exact_duplicates)
+            findings.append({"Kategorie": "Buchungslogik", "Ampel": "🟡", "Hinweis": f"{exact_duplicates} Zeile(n) in exakten Duplikaten – fachlich prüfen."})
 
-    if summary.empty:
+    if summary.empty and account_col is not None:
         score -= 30
         findings.append({"Kategorie": "Strukturfehler", "Ampel": "🔴", "Hinweis": "Keine Konten erkannt."})
 
@@ -191,9 +213,10 @@ all_findings = []
 for role in all_data["__Rolle"].drop_duplicates():
     role_data = all_data.loc[all_data["__Rolle"] == role].copy()
     role_summary, role_findings, remarks = analyze(role_data)
-    role_summary.insert(0, "Dateirolle", role)
-    role_summary["Score"] = int(role_findings.attrs["score"])
-    summary_parts.append(role_summary)
+    if not role_summary.empty:
+        role_summary.insert(0, "Dateirolle", role)
+        role_summary["Score"] = int(role_findings.attrs["score"])
+        summary_parts.append(role_summary)
     role_findings = role_findings.copy()
     role_findings.insert(0, "Dateirolle", role)
     all_findings.append(role_findings)
@@ -212,10 +235,10 @@ st.subheader("Kontenzusammenfassung")
 if summary.empty:
     st.warning("Keine Konten erkannt.")
 else:
-    st.dataframe(summary, use_container_width=True, hide_index=True)
+    st.dataframe(summary, width="stretch", hide_index=True)
 
 st.subheader("Fehler- und Prüfhinweise")
-st.dataframe(findings, use_container_width=True, hide_index=True)
+st.dataframe(findings, width="stretch", hide_index=True)
 
 st.subheader("PRÜFBERICHT-ZUSAMMENFASSUNG")
 scores = [value for value in summary["Score"] .dropna().unique()] if "Score" in summary else []

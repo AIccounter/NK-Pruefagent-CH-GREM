@@ -34,9 +34,14 @@ Er prüft insbesondere:
 - Umbuchungen
 - Rundungsdifferenzen
 
+## Streamlit-App
+
+Eine erste lokale Weboberfläche zur Sichtung von Excel-Exporten und für strukturelle Datenqualitätsprüfungen ist verfügbar. Setup und Grenzen stehen in [`APP.md`](APP.md). Die App-Ausgaben sind Hinweise und ersetzen keine manuelle fachliche Prüfung.
+
 ## Inhalt
 
 - [`NK-Agent.md`](NK-Agent.md) – vollständige Prüf- und Ausgaberegeln
+- [`APP.md`](APP.md) – Startanleitung und Grenzen der App
 - [`LICENSE`](LICENSE) – MIT-Lizenz
 
 ## Quellen
@@ -106,7 +111,7 @@ Bitte keine Daten aus laufenden Liegenschaften, Mieterverhältnissen oder vertra
 
 ## Haftung und fachliche Grenze
 
-Der Agent ist ein Prüf- und Assistenzwerkzeug. Er ersetzt keine rechtliche, steuerliche, revisionsrechtliche oder andere professionelle Fachberatung. Nutzerinnen und Nutzer tragen die Verantwortung für die fachliche Validierung und Weiterverwendung der Ergebnisse.
+Der Agent ist ein Prüf- und Assistenzwerkzeug. Er ersetzt keine rechtliche, steuerliche, revisionsrechtliche oder andere professionelle Fachberatung. Nutzerinnen und Nutzer tragen die Verantwortung für die fachliche Validierung.
 
 ## Lizenz
 
